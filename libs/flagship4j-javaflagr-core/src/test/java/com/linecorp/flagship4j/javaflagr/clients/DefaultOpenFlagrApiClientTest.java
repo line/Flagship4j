@@ -26,6 +26,7 @@ import java.net.ProtocolException;
 import java.util.Arrays;
 import java.util.Collections;
 
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -225,8 +226,8 @@ class DefaultOpenFlagrApiClientTest {
         assertEquals("on", client.postEvaluation(evaluationContext()).getVariantKey());
         OpenFlagrException exception = assertThrows(OpenFlagrException.class,
                                                     () -> client.postEvaluation(evaluationContext()));
-        assertInstanceOf(JsonParseException.class, exception.getCause());
-        assertTrue(exception.getCause().getMessage().contains("evaluation response exceeds JSON depth 100"));
+        JsonParseException cause = assertInstanceOf(JsonParseException.class, ExceptionUtils.getRootCause(exception));
+        assertTrue(cause.getMessage().contains("evaluation response exceeds JSON depth 100"));
     }
 
     @Test
