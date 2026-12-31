@@ -16,14 +16,23 @@
 package com.linecorp.flagship4j.javaflagr.clients;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
+import java.net.ProtocolException;
+import java.util.Arrays;
 import java.util.Collections;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import com.fasterxml.jackson.core.JsonParseException;
 
 import com.linecorp.flagship4j.javaflagr.DefaultOpenFlagr;
 import com.linecorp.flagship4j.javaflagr.configs.OpenFlagrConfig;
@@ -34,8 +43,13 @@ import com.linecorp.flagship4j.javaflagr.models.EvaluationResult;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
+import okhttp3.mockwebserver.SocketPolicy;
+import okio.Buffer;
+import okio.GzipSink;
 
 class DefaultOpenFlagrApiClientTest {
+
+    private static final int MAX_RESPONSE_BYTES = 1024 * 1024;
 
     /**
      * Evaluation response of OpenFlagr 1.2.3+, which contains fields unknown to this SDK
@@ -156,6 +170,65 @@ class DefaultOpenFlagrApiClientTest {
         assertThrows(OpenFlagrException.class, () -> client.postEvaluation(evaluationContext));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "identity", "gzip" })
+    void postEvaluationRejectsAnOversizedDeclaredLengthBeforeReadingTheBody(String encoding) {
+        mockWebServer.enqueue(jsonResponse("{}")
+                                      .setHeader("Content-Encoding", encoding)
+                                      .setHeader("Content-Length", MAX_RESPONSE_BYTES + 1)
+                                      .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END));
+
+        assertResponseTooLarge();
+    }
+
+    @Test
+    void postEvaluationAcceptsAChunkedBodyAtTheByteLimit() {
+        mockWebServer.enqueue(new MockResponse().setChunkedBody(paddedEvaluationResponse(MAX_RESPONSE_BYTES), 8192));
+
+        assertTrue(new DefaultOpenFlagr(config).isFeatureFlagOn("hello-world-enabled"));
+    }
+
+    @Test
+    void postEvaluationRejectsAnOversizedChunkedBodyBeforeTheResponseEnds() {
+        // MockWebServer sends only the first half, which is enough to exceed the byte limit.
+        mockWebServer.enqueue(new MockResponse()
+                                      .setChunkedBody(paddedEvaluationResponse(2 * (MAX_RESPONSE_BYTES + 8192)), 8192)
+                                      .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY));
+
+        assertResponseTooLarge();
+    }
+
+    @Test
+    void postEvaluationAcceptsAnOrdinaryGzipResponse() throws IOException {
+        mockWebServer.enqueue(gzipResponse(new Buffer().writeUtf8(EVALUATION_RESPONSE_WITH_UNKNOWN_FIELDS)));
+
+        assertTrue(new DefaultOpenFlagr(config).isFeatureFlagOn("hello-world-enabled"));
+    }
+
+    @Test
+    void gzipResponseUsesTheDecompressedSizeAndTriggersTheUsualFallback() throws IOException {
+        MockResponse response = gzipResponse(paddedEvaluationResponse(MAX_RESPONSE_BYTES + 1));
+        mockWebServer.enqueue(response);
+        mockWebServer.enqueue(response);
+
+        assertResponseTooLarge();
+        assertFalse(new DefaultOpenFlagr(config).isFeatureFlagOn("hello-world-enabled"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "variantAttachment", "unknownField" })
+    void postEvaluationChecksJsonDepthEvenForSkippedFields(String field) {
+        mockWebServer.enqueue(jsonResponse(nestedEvaluationResponse(field, 100)));
+        mockWebServer.enqueue(jsonResponse(nestedEvaluationResponse(field, 101)));
+        final DefaultOpenFlagrApiClient client = new DefaultOpenFlagrApiClient(config);
+
+        assertEquals("on", client.postEvaluation(evaluationContext()).getVariantKey());
+        OpenFlagrException exception = assertThrows(OpenFlagrException.class,
+                                                    () -> client.postEvaluation(evaluationContext()));
+        assertInstanceOf(JsonParseException.class, exception.getCause());
+        assertTrue(exception.getCause().getMessage().contains("evaluation response exceeds JSON depth 100"));
+    }
+
     @Test
     void postEvaluationFailsWhenTheContextCannotBeSerialized() {
         final DefaultOpenFlagrApiClient client = new DefaultOpenFlagrApiClient(config);
@@ -205,6 +278,36 @@ class DefaultOpenFlagrApiClientTest {
         return new MockResponse()
                 .setHeader("Content-Type", "application/json")
                 .setBody(body);
+    }
+
+    private void assertResponseTooLarge() {
+        final DefaultOpenFlagrApiClient client = new DefaultOpenFlagrApiClient(config);
+        OpenFlagrException exception = assertThrows(OpenFlagrException.class,
+                                                    () -> client.postEvaluation(evaluationContext()));
+        assertInstanceOf(ProtocolException.class, exception.getCause());
+        assertEquals("evaluation response exceeds " + MAX_RESPONSE_BYTES + " bytes", exception.getCause().getMessage());
+    }
+
+    private static Buffer paddedEvaluationResponse(int size) {
+        Buffer body = new Buffer().writeUtf8(EVALUATION_RESPONSE_WITH_UNKNOWN_FIELDS);
+        byte[] padding = new byte[size - (int) body.size()];
+        Arrays.fill(padding, (byte) ' ');
+        return body.write(padding);
+    }
+
+    private static MockResponse gzipResponse(Buffer body) throws IOException {
+        Buffer compressedBody = new Buffer();
+        try (GzipSink gzip = new GzipSink(compressedBody)) {
+            gzip.write(body, body.size());
+        }
+        return new MockResponse().setHeader("Content-Encoding", "gzip").setBody(compressedBody);
+    }
+
+    private static String nestedEvaluationResponse(String field, int depth) {
+        // The response object contributes one level and the field's object contributes another.
+        String arrays = String.join("", Collections.nCopies(depth - 2, "["))
+                + "0" + String.join("", Collections.nCopies(depth - 2, "]"));
+        return "{\"" + field + "\":{\"nested\":" + arrays + "},\"flagID\":42,\"variantKey\":\"on\"}";
     }
 
 }

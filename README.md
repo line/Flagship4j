@@ -91,6 +91,11 @@ flagship4j:
 | `writeTimeout`      | The maximum time of inactivity between two data packets when sending the request to the OpenFlagr host | Yes      |               |
 | `callTimeout`       | The time limit for a complete HTTP call to the OpenFlagr host                                          | Yes      |               |
 
+The default OpenFlagr client uses the evaluator endpoint supplied by the application configuration.
+It accepts evaluation responses up to 1 MiB (1,048,576 bytes) both before and after gzip decompression.
+JSON nesting is limited to 100 levels, counting the root object as level one. Evaluation uses its usual fallback
+behavior when a response exceeds a limit.
+
 ## Examples
 
 | Name                                                                                                                             | Description                                                     |
